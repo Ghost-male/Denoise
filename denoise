@@ -1,0 +1,368 @@
+
+# ═══════════════════════════════════════════════════════════════════════════
+# 1. 动态混合数据集加载器 (Hybrid DataLoader)
+# ═══════════════════════════════════════════════════════════════════════════
+class HybridDenoisingDataset(Dataset):
+    def __init__(self, data_train_dir, crop_size=128, num_crops=8, sigma_range=(10, 50)):
+        self.crop_size = crop_size
+        self.num_crops = num_crops
+        self.sigma_range = sigma_range
+        self.image_pairs = []
+
+        div2k_dir = os.path.join(data_train_dir, 'DIV2K_train_HR')
+        if os.path.exists(div2k_dir):
+            div2k_files = sorted(glob.glob(os.path.join(div2k_dir, '*.png')) +
+                                 glob.glob(os.path.join(div2k_dir, '*.jpg')))
+            for f in div2k_files:
+                self.image_pairs.append((f, None, True))
+            print(f"✅ 已加载 DIV2K 图像: {len(div2k_files)} 张 (用于动态合成高斯噪声)")
+
+        sidd_dir = os.path.join(data_train_dir, 'SIDD')
+        if os.path.exists(sidd_dir):
+            sidd_subfolders = [f for f in os.listdir(sidd_dir) if os.path.isdir(os.path.join(sidd_dir, f))]
+            sidd_count = 0
+            for sub in sidd_subfolders:
+                sp = os.path.join(sidd_dir, sub)
+                gt_files = glob.glob(os.path.join(sp, 'GT*.png')) + glob.glob(os.path.join(sp, 'GT*.jpg'))
+                ny_files = glob.glob(os.path.join(sp, 'NOISY*.png')) + glob.glob(os.path.join(sp, 'NOISY*.jpg'))
+                if gt_files and ny_files:
+                    self.image_pairs.append((gt_files[0], ny_files[0], False))
+                    sidd_count += 1
+            print(f"✅ 已加载 SIDD 图像: {sidd_count} 对 (真实噪声)")
+
+        print(f"📊 训练集总计: {len(self.image_pairs)} 个基础图像，每图裁剪 {num_crops} 次，共 {len(self)} 个样本。")
+
+    def __len__(self):
+        return len(self.image_pairs) * self.num_crops
+
+    def __getitem__(self, idx):
+        pair_idx = idx // self.num_crops
+        clean_path, noisy_path, is_synthetic = self.image_pairs[pair_idx]
+
+        clean_img = Image.open(clean_path).convert('RGB')
+        clean_t = tvf.to_tensor(clean_img)
+
+        i, j, h, w = transforms.RandomCrop.get_params(clean_t, output_size=(self.crop_size, self.crop_size))
+
+        if is_synthetic:
+            clean_crop = tvf.crop(clean_t, i, j, h, w)
+            if np.random.rand() > 0.5: clean_crop = tvf.hflip(clean_crop)
+            if np.random.rand() > 0.5: clean_crop = tvf.vflip(clean_crop)
+
+            sigma = np.random.uniform(self.sigma_range[0], self.sigma_range[1]) / 255.0
+            noise = torch.randn_like(clean_crop) * sigma
+            noisy_crop = torch.clamp(clean_crop + noise, 0.0, 1.0)
+        else:
+            noisy_img = Image.open(noisy_path).convert('RGB')
+            noisy_t = tvf.to_tensor(noisy_img)
+            clean_crop = tvf.crop(clean_t, i, j, h, w)
+            noisy_crop = tvf.crop(noisy_t, i, j, h, w)
+
+            if np.random.rand() > 0.5: clean_crop, noisy_crop = tvf.hflip(clean_crop), tvf.hflip(noisy_crop)
+            if np.random.rand() > 0.5: clean_crop, noisy_crop = tvf.vflip(clean_crop), tvf.vflip(noisy_crop)
+
+        return clean_crop, noisy_crop
+
+
+# ═══════════════════════════════════════════════════════════════════════════
+# 2. 改进型高保真损失函数 (修复 FP16 数值下溢)
+# ═══════════════════════════════════════════════════════════════════════════
+class CharbonnierLoss(nn.Module):
+    def __init__(self, eps=1e-3):
+        super().__init__()
+        self.eps = eps
+
+    def forward(self, x, y):
+        diff = x.float() - y.float()
+        return torch.mean(torch.sqrt(diff ** 2 + self.eps ** 2)).type_as(x)
+
+
+class EdgeLoss(nn.Module):
+    def __init__(self):
+        super().__init__()
+        kx = torch.tensor([[-1, 0, 1], [-2, 0, 2], [-1, 0, 1]], dtype=torch.float32).view(1, 1, 3, 3)
+        ky = torch.tensor([[-1, -2, -1], [0, 0, 0], [1, 2, 1]], dtype=torch.float32).view(1, 1, 3, 3)
+        self.register_buffer('kx', kx)
+        self.register_buffer('ky', ky)
+
+    def gradient(self, x):
+        gray = x.mean(dim=1, keepdim=True).float()
+        g_x = F.conv2d(gray, self.kx.type_as(gray), padding=1)
+        g_y = F.conv2d(gray, self.ky.type_as(gray), padding=1)
+        return torch.sqrt(g_x ** 2 + g_y ** 2 + 1e-6).type_as(x)
+
+    def forward(self, x, y):
+        return F.l1_loss(self.gradient(x), self.gradient(y))
+
+
+def ssim_loss_fn(pred, target):
+    try:
+        from pytorch_msssim import ssim
+        return 1.0 - ssim(pred, target, data_range=1.0, size_average=True)
+    except ImportError:
+        return torch.tensor(0.0, device=pred.device)
+
+
+# ═══════════════════════════════════════════════════════════════════════════
+# 3. 核心网络模型 (6层编码、双跳接、双线性上采样)
+# ═══════════════════════════════════════════════════════════════════════════
+class NoiseEstimationNetwork(nn.Module):
+    def __init__(self, in_channels=3, num_layers=20):
+        super().__init__()
+        layers = [nn.Conv2d(in_channels, 64, 3, 1, 1), nn.ReLU(inplace=True)]
+        for _ in range(num_layers - 2):
+            layers.append(nn.Conv2d(64, 64, 3, 1, 1))
+            layers.append(nn.ReLU(inplace=True))
+        layers.append(nn.Conv2d(64, 1, 3, 1, 1))
+        self.net = nn.Sequential(*layers)
+
+    def forward(self, x): return torch.sigmoid(self.net(x))
+
+
+class ResidualDenseBlock(nn.Module):
+    def __init__(self, channels=64, growth_rate=32):
+        super().__init__()
+        self.conv1 = nn.Conv2d(channels, growth_rate, 3, 1, 1)
+        self.conv2 = nn.Conv2d(channels + growth_rate, growth_rate, 3, 1, 1)
+        self.conv3 = nn.Conv2d(channels + 2 * growth_rate, growth_rate, 3, 1, 1)
+        self.conv4 = nn.Conv2d(channels + 3 * growth_rate, growth_rate, 3, 1, 1)
+        self.conv5 = nn.Conv2d(channels + 4 * growth_rate, channels, 3, 1, 1)
+        self.relu = nn.ReLU(inplace=True)
+
+    def forward(self, x):
+        x1 = self.relu(self.conv1(x))
+        x2 = self.relu(self.conv2(torch.cat([x, x1], 1)))
+        x3 = self.relu(self.conv3(torch.cat([x, x1, x2], 1)))
+        x4 = self.relu(self.conv4(torch.cat([x, x1, x2, x3], 1)))
+        x5 = self.conv5(torch.cat([x, x1, x2, x3, x4], 1))
+        return x5 * 0.2 + x
+
+
+def conv_relu(in_ch, out_ch):
+    return nn.Sequential(nn.Conv2d(in_ch, out_ch, 3, 1, 1), nn.ReLU(inplace=True))
+
+
+def upsample_conv(in_ch, out_ch):
+    """【修改点 1】双线性插值替代转置卷积，消除棋盘伪影"""
+    return nn.Sequential(
+        nn.Upsample(scale_factor=2, mode='bilinear', align_corners=True),
+        nn.Conv2d(in_ch, out_ch, 3, 1, 1),
+        nn.ReLU(inplace=True)
+    )
+
+
+class UNetDenoisingNetwork(nn.Module):
+    def __init__(self, in_channels=3, out_channels=3):
+        super().__init__()
+        # 【修改点 2】额外增加 enc5 层，实现更深层的感受野
+        self.enc1 = nn.Sequential(conv_relu(in_channels + 1, 64), conv_relu(64, 64))
+        self.enc2 = nn.Sequential(conv_relu(64, 128), conv_relu(128, 128))
+        self.enc3 = nn.Sequential(conv_relu(128, 256), conv_relu(256, 256))
+        self.enc4 = nn.Sequential(conv_relu(256, 512), conv_relu(512, 512))
+        self.enc5 = nn.Sequential(conv_relu(512, 512), conv_relu(512, 512))
+
+        self.pool = nn.MaxPool2d(2, 2)
+
+        # 瓶颈层现在连接的是 pool(e5)
+        self.bottleneck = nn.Sequential(
+            conv_relu(512, 512),
+            ResidualDenseBlock(512), ResidualDenseBlock(512),
+            ResidualDenseBlock(512), ResidualDenseBlock(512),
+            conv_relu(512, 512)
+        )
+
+        # 【修改点 4】双跳跃连接解码器 (准确推算各层通道合并后的尺寸)
+        self.up5 = upsample_conv(512, 256)
+        # dec5: up5(256) + e5(512) + pool(e4)(512) = 1280
+        self.dec5 = nn.Sequential(conv_relu(1280, 512), conv_relu(512, 512))
+
+        self.up4 = upsample_conv(512, 256)
+        # dec4: up4(256) + e4(512) + pool(e3)(256) = 1024
+        self.dec4 = nn.Sequential(conv_relu(1024, 256), conv_relu(256, 256))
+
+        self.up3 = upsample_conv(256, 128)
+        # dec3: up3(128) + e3(256) + pool(e2)(128) = 512
+        self.dec3 = nn.Sequential(conv_relu(512, 128), conv_relu(128, 128))
+
+        self.up2 = upsample_conv(128, 64)
+        # dec2: up2(64) + e2(128) + pool(e1)(64) = 256
+        self.dec2 = nn.Sequential(conv_relu(256, 64), conv_relu(64, 64))
+
+        self.up1 = upsample_conv(64, 32)
+        # e1 是最浅层，没有更浅的供双跳接
+        # dec1: up1(32) + e1(64) = 96
+        self.dec1 = nn.Sequential(conv_relu(96, 32), conv_relu(32, 32))
+
+        self.final_conv = nn.Conv2d(32, out_channels, 3, 1, 1)
+
+    def safe_concat(self, up_f, cur_f, prev_f=None):
+        """严格尺寸对齐的安全拼接函数，避免由于奇数裁剪引起的尺寸不匹配报错"""
+        if up_f.shape[2:] != cur_f.shape[2:]:
+            up_f = F.interpolate(up_f, size=cur_f.shape[2:], mode='bilinear', align_corners=True)
+        if prev_f is not None:
+            if prev_f.shape[2:] != cur_f.shape[2:]:
+                prev_f = F.adaptive_max_pool2d(prev_f, output_size=cur_f.shape[2:])
+            return torch.cat([up_f, cur_f, prev_f], dim=1)
+        return torch.cat([up_f, cur_f], dim=1)
+
+    def forward(self, x, noise_map):
+        if noise_map.shape[2:] != x.shape[2:]:
+            noise_map = F.interpolate(noise_map, size=x.shape[2:], mode='bilinear', align_corners=True)
+
+        x_in = torch.cat([x, noise_map], dim=1)
+
+        # 编码
+        e1 = self.enc1(x_in)
+        e2 = self.enc2(self.pool(e1))
+        e3 = self.enc3(self.pool(e2))
+        e4 = self.enc4(self.pool(e3))
+        e5 = self.enc5(self.pool(e4))
+
+        # 瓶颈
+        b = self.bottleneck(self.pool(e5))
+
+        # 解码 + 跨尺度双跳跃连接
+        d5 = self.dec5(self.safe_concat(self.up5(b), e5, self.pool(e4)))
+        d4 = self.dec4(self.safe_concat(self.up4(d5), e4, self.pool(e3)))
+        d3 = self.dec3(self.safe_concat(self.up3(d4), e3, self.pool(e2)))
+        d2 = self.dec2(self.safe_concat(self.up2(d3), e2, self.pool(e1)))
+        d1 = self.dec1(self.safe_concat(self.up1(d2), e1))
+
+        return x - self.final_conv(d1)
+
+
+class PriorGuidedDenoisingNet(nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.noise_estimator = NoiseEstimationNetwork()
+        self.denoiser = UNetDenoisingNetwork()
+
+    def forward(self, noisy):
+        noise_map = self.noise_estimator(noisy)
+        denoised = self.denoiser(noisy, noise_map)
+        return denoised, noise_map
+
+
+# ═══════════════════════════════════════════════════════════════════════════
+# 4. 学术绘图工具
+# ═══════════════════════════════════════════════════════════════════════════
+def plot_academic_loss_curves(history, save_path='training_loss_curves.png'):
+    epochs = range(1, len(history['total']) + 1)
+    fig, axes = plt.subplots(2, 3, figsize=(16, 10))
+    fig.suptitle('Convergence Analysis of Hybrid Loss Components', fontsize=16, fontweight='bold', y=0.95)
+
+    metrics = [
+        ('total', 'Total Loss', 'black', axes[0, 0]),
+        ('charb', 'Charbonnier Loss (Reconstruction)', '#1f77b4', axes[0, 1]),
+        ('edge', 'Edge Loss (Sobel High-Frequency)', '#2ca02c', axes[0, 2]),
+        ('ssim', 'SSIM Loss (Structure)', '#ff7f0e', axes[1, 0]),
+        ('noise', 'Noise Prior Loss (MSE)', '#d62728', axes[1, 1])
+    ]
+
+    for key, title, color, ax in metrics:
+        ax.plot(epochs, history[key], label=title, color=color, linewidth=2)
+        ax.set_title(title, fontsize=12, fontweight='bold')
+        ax.set_xlabel('Epoch', fontsize=10)
+        ax.set_ylabel('Loss Value', fontsize=10)
+        ax.grid(True, linestyle='--', alpha=0.6)
+        ax.legend(loc='upper right', fontsize=9)
+
+    axes[1, 2].axis('off')
+    plt.tight_layout(rect=[0, 0.03, 1, 0.93])
+    plt.savefig(save_path, dpi=300, bbox_inches='tight')
+    print(f"\n📈 训练损失收敛图已保存至: {save_path}")
+    plt.close()
+
+
+# ═══════════════════════════════════════════════════════════════════════════
+# 5. 主训练流水线 (动态 Loss 调整)
+# ═══════════════════════════════════════════════════════════════════════════
+def main():
+    TRAIN_DIR = 'data-train'
+    MODEL_SAVE_PATH = 'prior_guided_denoiser_final.pth'
+
+    NUM_EPOCHS = 200
+    BATCH_SIZE = 16
+    LEARNING_RATE = 2e-4
+
+    print("\n" + "=" * 70)
+    print("📂 正在构建混合训练集 (Hybrid Dataset)...")
+    train_ds = HybridDenoisingDataset(TRAIN_DIR, crop_size=128, num_crops=8)
+
+    train_dl = DataLoader(
+        train_ds, batch_size=BATCH_SIZE, shuffle=True,
+        num_workers=4, pin_memory=True, prefetch_factor=2, persistent_workers=True
+    )
+
+    model = PriorGuidedDenoisingNet().to(DEVICE)
+    optimizer = optim.Adam(model.parameters(), lr=LEARNING_RATE, weight_decay=1e-6)
+    scheduler = optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=NUM_EPOCHS, eta_min=1e-6)
+
+    scaler = torch.cuda.amp.GradScaler()
+    charbonnier = CharbonnierLoss().to(DEVICE)
+    edge_loss = EdgeLoss().to(DEVICE)
+
+    print("\n" + "=" * 70)
+    print(f"🔥 开始高保真去噪训练 (Total Epochs: {NUM_EPOCHS})")
+    print("=" * 70)
+
+    history = {'total': [], 'charb': [], 'edge': [], 'ssim': [], 'noise': []}
+
+    for epoch in range(1, NUM_EPOCHS + 1):
+        model.train()
+
+        # 【修改点 3】根据进度动态调整 Loss 权重 (Dynamic Weights)
+        progress = (epoch - 1) / NUM_EPOCHS
+        w_charb = 1.0
+        w_edge = 0.05 + 0.15 * progress  # 初期0.05 -> 后期0.2 (逐步强化高频纹理)
+        w_ssim = 0.10 + 0.30 * progress  # 初期0.1 -> 后期0.4 (强化结构防模糊)
+        w_noise = 0.50 * (1.0 - 0.5 * progress)  # 初期0.5 -> 后期0.25 (降低先验干涉)
+
+        ep_losses = {'total': 0., 'charb': 0., 'edge': 0., 'ssim': 0., 'noise': 0.}
+        valid_batches = 0
+
+        pbar = tqdm(train_dl, desc=f"Ep {epoch:>3}/{NUM_EPOCHS}", leave=False, dynamic_ncols=True, colour='green')
+
+        for clean, noisy in pbar:
+            clean, noisy = clean.to(DEVICE), noisy.to(DEVICE)
+            optimizer.zero_grad()
+
+            with torch.cuda.amp.autocast():
+                denoised, noise_map = model(noisy)
+
+                l_charb = charbonnier(denoised, clean)
+                l_edge = edge_loss(denoised, clean)
+                l_ssim = ssim_loss_fn(denoised, clean)
+
+                real_noise = torch.abs(noisy - clean)
+                l_noise = F.mse_loss(noise_map, real_noise)
+
+                # 应用动态计算的权重
+                loss = (w_charb * l_charb) + (w_edge * l_edge) + (w_ssim * l_ssim) + (w_noise * l_noise)
+
+            if torch.isnan(loss) or torch.isinf(loss):
+                optimizer.zero_grad()
+                continue
+
+            scaler.scale(loss).backward()
+            scaler.unscale_(optimizer)
+            torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=1.0)
+            scaler.step(optimizer)
+            scaler.update()
+
+            valid_batches += 1
+            ep_losses['total'] += loss.item()
+            ep_losses['charb'] += l_charb.item()
+            ep_losses['edge'] += l_edge.item()
+            ep_losses['ssim'] += l_ssim.item()
+            ep_losses['noise'] += l_noise.item()
+
+            pbar.set_postfix(Loss=f"{loss.item():.4f}")
+
+        scheduler.step()
+
+        if valid_batches > 0:
+            for k in history.keys(): history[k].append(ep_losses[k] / valid_batches)
+            if epoch % 5 == 0 or epoch == 1:
+                print(
+                    f"  ➜ Epoch {epoch:3d} 完成 | Avg Loss: {history['total'][-1]:.5f} | LR: {scheduler.get_last_lr()[0]:.2e}")
